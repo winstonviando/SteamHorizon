@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Callable, Protocol, Sequence, cast
 
 import json
 import numpy as np
@@ -357,7 +358,7 @@ def _map_genre(tags) -> str:
         for g, kws in _TAG_MAP.items():
             if tok in kws:
                 score[g] += w
-    best = max(score, key=score.get)
+    best = max(score, key=lambda genre: score[genre])
     return best if score[best] > 0 else "Casual_Sandbox"
 
 
@@ -734,8 +735,9 @@ def log_target(m6: np.ndarray | pd.Series) -> np.ndarray:
     return np.log(np.maximum(0.0, arr) + 1.0)
 
 
-def inverse_target(y_hat: np.ndarray) -> np.ndarray:
-    return np.maximum(0.0, np.exp(np.clip(y_hat, -20.0, 20.0)) - 1.0)
+def inverse_target(y_hat: object) -> np.ndarray:
+    values = np.asarray(y_hat, dtype=float)
+    return np.maximum(0.0, np.exp(np.clip(values, -20.0, 20.0)) - 1.0)
 
 
 def survival_targets(df: pd.DataFrame) -> pd.DataFrame:
@@ -968,13 +970,20 @@ class SurvivalCovariates:
         return raw[COX_FEATURES]
 
 
+class SurvivalPredictor(Protocol):
+    def predict_survival_function(
+        self, X: pd.DataFrame
+    ) -> Sequence[Callable[[np.ndarray], np.ndarray]]:
+        ...
+
+
 @dataclass
 class SurvivalBundle:
     cov: SurvivalCovariates
     cox: CoxPHFitter
     cox_summary: pd.DataFrame
     cox_cindex: float
-    rsf: object | None
+    rsf: SurvivalPredictor | None
     rsf_cindex: float | None
     ibs: float | None
     km_data: pd.DataFrame
@@ -1058,7 +1067,10 @@ def fit_survival(
             t_lo, t_hi = y[idx_te]["time"].min(), y[idx_te]["time"].max()
             times = np.array([t for t in range(1, 7) if t_lo <= t < t_hi], float)
             if len(times) >= 2 and integrated_brier_score is not None:
-                sf = rsf.predict_survival_function(X.iloc[idx_te])
+                sf = cast(
+                    Sequence[Callable[[np.ndarray], np.ndarray]],
+                    rsf.predict_survival_function(X.iloc[idx_te]),
+                )
                 surv = np.asarray([fn(times) for fn in sf])
                 ibs = float(integrated_brier_score(y[idx_tr], y[idx_te], surv, times))
             else:
@@ -1071,7 +1083,17 @@ def fit_survival(
     km = df[["genre"]].copy()
     km["tier"] = X["tier"].astype(int).to_numpy()
     km = pd.concat([km, st[["T", "event"]]], axis=1)
-    return SurvivalBundle(cov, cph, summ, cox_c, rsf, rsf_c, ibs, km, notes)
+    return SurvivalBundle(
+        cov,
+        cph,
+        summ,
+        cox_c,
+        cast(SurvivalPredictor | None, rsf),
+        rsf_c,
+        ibs,
+        km,
+        notes,
+    )
 
 
 def km_curve(T: pd.Series, E: pd.Series) -> pd.DataFrame:
@@ -1090,7 +1112,8 @@ def survival_curve(sb: SurvivalBundle, game: pd.DataFrame) -> pd.DataFrame:
     )
     out = pd.DataFrame({"month": t, "Cox PH": np.r_[1.0, cox_s]})
     if sb.rsf is not None:
-        fn = sb.rsf.predict_survival_function(X)[0]
+        rsf = cast(SurvivalPredictor, sb.rsf)
+        fn = rsf.predict_survival_function(X)[0]
         lo, hi = fn.domain
         out["Random Survival Forest"] = [1.0] + [
             float(fn(np.clip(x, lo, hi))) for x in range(1, 7)
@@ -1149,7 +1172,11 @@ def _primary_card(
     else:
         key = "maintain"
 
-    card = {"key": key, "color": _COLORS[key], "headline": _SPEC_ACTIONS[key]}
+    card: dict[str, object] = {
+        "key": key,
+        "color": _COLORS[key],
+        "headline": _SPEC_ACTIONS[key],
+    }
 
     if key == "quality":
         card.update(
