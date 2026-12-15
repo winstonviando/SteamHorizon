@@ -58,7 +58,11 @@ TERMS = {
     "mape": ("MAPE (Mean Absolute Percentage Error)",
              "On average, how far off the guess is in percent. 20% means the guess is usually about 20% away from "
              "the real number. Lower is better."),
-    "acc": ("Accuracy %", "100% minus MAPE. Higher is better."),
+    "acc": ("Accuracy %", "100% minus the median percentage error (the typical game's miss). Higher is better. "
+            "The median is used because a few tiny games (0-5 players) make plain MAPE explode."),
+    "medape": ("Median APE", "The typical game's percentage error. Half the games are closer than this. Lower is better."),
+    "wmape": ("wMAPE", "Total error divided by total real players, so big games count more. Lower is better."),
+    "logr2": ("Log R2", "How much of the up-and-down in log player counts the model explains. 1.0 is perfect, 0 is no better than guessing the average."),
     "da": ("dA % (accuracy gain)",
            "How many percentage points the accuracy goes up when one more month of data is added "
            "(H2 compared with H1, H3 compared with H2)."),

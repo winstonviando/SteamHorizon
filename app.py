@@ -33,6 +33,7 @@ def df_key(df: pd.DataFrame) -> str:
     show_spinner="Training 4 models x 3 horizons and fitting survival models...",
 )
 def get_models(key: str, test_size: float, seed: int, _df: pd.DataFrame):
+    _ = key
     rb = core.train_regressors(_df, test_size=test_size, seed=seed)
     sb = core.fit_survival(_df, rb.ref, test_size=test_size, seed=seed)
     return rb, sb

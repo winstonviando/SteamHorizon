@@ -23,7 +23,7 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.model_selection import train_test_split
 from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import QuantileTransformer
 
 try:
     from sksurv.ensemble import RandomSurvivalForest
@@ -778,58 +778,84 @@ def stagnancy_horizon(df: pd.DataFrame) -> pd.Series:
 # 3.5.1 / 3.6.1  Regression engine
 # --------------------------------------------------------------------------- #
 def make_model(name: str, seed: int, n_train: int = 1000):
+    """Regularised for small tabular data (a few hundred rows, heavy-tailed CCU)."""
     if name == "XGBoost":
         return XGBRegressor(
-            n_estimators=300,
-            learning_rate=0.05,
-            max_depth=4,
+            n_estimators=400,
+            learning_rate=0.03,
+            max_depth=3,
+            min_child_weight=3,
             subsample=0.8,
-            colsample_bytree=0.9,
-            reg_lambda=1.0,
+            colsample_bytree=0.8,
+            reg_lambda=5.0,
             random_state=seed,
             n_jobs=2,
         )
     if name == "LightGBM":
         return LGBMRegressor(
-            n_estimators=300,
-            learning_rate=0.05,
-            num_leaves=15,
+            n_estimators=400,
+            learning_rate=0.03,
+            num_leaves=7,
+            min_child_samples=10,
             subsample=0.8,
             subsample_freq=1,
-            colsample_bytree=0.9,
+            colsample_bytree=0.8,
+            reg_lambda=5.0,
             random_state=seed,
             n_jobs=2,
             verbose=-1,
         )
     if name == "Random Forest":
-        return RandomForestRegressor(n_estimators=300, random_state=seed, n_jobs=-1)
+        return RandomForestRegressor(
+            n_estimators=300, min_samples_leaf=3, random_state=seed, n_jobs=-1
+        )
     if name == "MLP":
+        # Quantile transform tames the heavy-tailed CCU features that made the
+        # plain StandardScaler MLP explode (MAE in the millions).
         return make_pipeline(
-            StandardScaler(),
+            QuantileTransformer(
+                n_quantiles=max(10, min(200, n_train)),
+                output_distribution="normal",
+                random_state=seed,
+            ),
             MLPRegressor(
                 hidden_layer_sizes=(64, 32),
                 activation="relu",
                 solver="adam",
-                max_iter=1000,
-                early_stopping=n_train >= 50,  # needs enough rows for a validation split
+                alpha=1e-2,
+                max_iter=2000,
+                early_stopping=n_train >= 50,
                 random_state=seed,
             ),
         )
     raise ValueError(name)
 
 
+# "median": Accuracy % = 100 - median APE  (robust; recommended for skewed CCU)
+# "mape"  : Accuracy % = 100 - MAPE        (original spec; collapses to 0 on tiny-CCU games)
+ACCURACY_BASIS = "median"
+
+
 def regression_metrics(m6_true: np.ndarray, m6_hat: np.ndarray) -> dict:
     err = m6_true - m6_hat
     mae = float(np.mean(np.abs(err)))
     rmse = float(np.sqrt(np.mean(err**2)))
-    mape = float(
-        100.0 * np.mean(np.abs(((m6_true + 1) - (m6_hat + 1)) / (m6_true + 1)))
-    )
+    ape = np.abs(((m6_true + 1) - (m6_hat + 1)) / (m6_true + 1))
+    mape = float(100.0 * np.mean(ape))
+    median_ape = float(100.0 * np.median(ape))
+    wmape = float(100.0 * np.abs(err).sum() / max(float(np.sum(m6_true)), EPS))
+    la, lh = np.log1p(m6_true), np.log1p(m6_hat)
+    ss_tot = float(np.sum((la - la.mean()) ** 2))
+    log_r2 = float(1.0 - np.sum((la - lh) ** 2) / ss_tot) if ss_tot > 0 else float("nan")
+    basis = median_ape if ACCURACY_BASIS == "median" else mape
     return {
         "MAE": mae,
         "RMSE": rmse,
         "MAPE": mape,
-        "Accuracy %": max(0.0, 100.0 - mape),
+        "Median APE": median_ape,
+        "wMAPE": wmape,
+        "Log R2": log_r2,
+        "Accuracy %": max(0.0, 100.0 - basis),
     }
 
 
@@ -840,6 +866,7 @@ class RegressionBundle:
     fitted: dict
     feature_columns: dict
     ref: Reference
+    ref_max_log: float = 12.0
 
 
 def train_regressors(
@@ -864,7 +891,9 @@ def train_regressors(
         for name in MODELS:
             mdl = make_model(name, seed, n_train=len(idx_tr))
             mdl.fit(X.iloc[idx_tr], y[idx_tr])
-            m6_hat = inverse_target(mdl.predict(X.iloc[idx_te]))
+            prediction = np.asarray(mdl.predict(X.iloc[idx_te]), dtype=float)
+            y_hat = np.clip(prediction, 0.0, y[idx_tr].max() + 0.5)
+            m6_hat = inverse_target(y_hat)
             m6_true = m6_all[idx_te]
             met = regression_metrics(m6_true, m6_hat)
             rows.append({"Model": name, "Horizon": h, **met})
@@ -899,6 +928,7 @@ def train_regressors(
         fitted,
         {h: list(feats[h].columns) for h in HORIZONS},
         ref,
+        float(y[idx_tr].max()),
     )
 
 
@@ -906,7 +936,8 @@ def predict_m6(
     bundle: RegressionBundle, df: pd.DataFrame, model: str, horizon: str
 ) -> np.ndarray:
     X = build_features(df, bundle.ref)[horizon][bundle.feature_columns[horizon]]
-    return inverse_target(bundle.fitted[(model, horizon)].predict(X))
+    y_hat = np.asarray(bundle.fitted[(model, horizon)].predict(X), dtype=float)
+    return inverse_target(np.clip(y_hat, 0.0, bundle.ref_max_log + 0.5))
 
 
 # --------------------------------------------------------------------------- #
