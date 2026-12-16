@@ -23,7 +23,7 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.model_selection import train_test_split
 from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import QuantileTransformer
+from sklearn.preprocessing import QuantileTransformer, StandardScaler
 
 try:
     from sksurv.ensemble import RandomSurvivalForest
@@ -891,8 +891,7 @@ def train_regressors(
         for name in MODELS:
             mdl = make_model(name, seed, n_train=len(idx_tr))
             mdl.fit(X.iloc[idx_tr], y[idx_tr])
-            prediction = np.asarray(mdl.predict(X.iloc[idx_te]), dtype=float)
-            y_hat = np.clip(prediction, 0.0, y[idx_tr].max() + 0.5)
+            y_hat = np.clip(mdl.predict(X.iloc[idx_te]), 0.0, y[idx_tr].max() + 0.5)
             m6_hat = inverse_target(y_hat)
             m6_true = m6_all[idx_te]
             met = regression_metrics(m6_true, m6_hat)
@@ -936,7 +935,7 @@ def predict_m6(
     bundle: RegressionBundle, df: pd.DataFrame, model: str, horizon: str
 ) -> np.ndarray:
     X = build_features(df, bundle.ref)[horizon][bundle.feature_columns[horizon]]
-    y_hat = np.asarray(bundle.fitted[(model, horizon)].predict(X), dtype=float)
+    y_hat = bundle.fitted[(model, horizon)].predict(X)
     return inverse_target(np.clip(y_hat, 0.0, bundle.ref_max_log + 0.5))
 
 

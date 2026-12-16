@@ -121,6 +121,31 @@ TERMS = {
     "roadmap": ("Roadmap", "A public plan that tells players which updates are coming and roughly when."),
     "steamworks": ("Steamworks",
                    "Valve's dashboard where developers see sales, wishlists and player numbers for their game."),
+    "panel": ("Game x month panel",
+              "A table with one row for every month of every game. It lets us compare a game with itself before and after "
+              "a patch or a sale, instead of only comparing different games."),
+    "cumeffect": ("Effect after an event",
+                  "How much higher (or lower) the player count is, in percent, compared with the same game if the event had "
+                  "not happened. 'Same month' counts the event month, '+1 month' the month after, and so on."),
+    "pretrend": ("Pre-trend check",
+                 "A fairness test. If next month's patch or sale already 'explains' this month's player change, the developer "
+                 "is timing events to what players do, and the effect is overstated."),
+    "baseline": ("Do nothing",
+                 "The forecast if you release no patch and run no sale in the next 3 months. Your plan is compared with this."),
+    "range80": ("80% range",
+                "The band where the real player count has landed about 8 times out of 10 for games the model had not seen. "
+                "A wider band means less certainty."),
+    "bump": ("Bump",
+             "The short rise in players after a patch or a sale. It fades back to normal within about 3 months."),
+    "cadence": ("Update cadence",
+                "How regularly a game is patched, for example every month versus once a year."),
+    "minplayers": ("Your minimum",
+                   "The monthly average player count below which the game is no longer worth running. You set it; the planner "
+                   "checks how long each routine stays above it."),
+    "devweek": ("Dev-week",
+                "One week of development work. You enter how many weeks a patch or a sale costs you, so routines can be compared by effort."),
+    "playermonths": ("Player-months",
+                     "Players added up over time. 1,000 players for 3 months is 3,000 player-months."),
     "wishlist": ("Wishlist",
                  "Players who saved your game to buy it later. Steam notifies them about updates and sales."),
 }
@@ -132,6 +157,9 @@ TAB_TERMS = {
                  "acc", "da", "split", "seed", "tier"],
     "survival": ["survival", "tau", "event", "censored", "st", "km", "cox", "hr", "pval", "ci", "sd", "cindex",
                  "rsf", "ibs", "tstar", "box", "tier", "genre", "split", "seed"],
+    "panel": ["ccu", "panel", "cumeffect", "ci", "pretrend", "update", "sale", "genre", "dlc", "tier"],
+    "planner": ["ccu", "baseline", "range80", "medape", "update", "sale", "genre", "pctchange", "split"],
+    "sustain": ["ccu", "bump", "cadence", "minplayers", "devweek", "playermonths", "update", "sale", "genre", "ci", "median"],
     "advisor": ["ccu", "m", "m6hat", "drop", "pctchange", "decel", "tier", "typical", "status", "priority", "st",
                 "tau", "dlc", "update", "posrev", "sale", "liveops", "roadmap", "steamworks", "wishlist",
                 "cox"],

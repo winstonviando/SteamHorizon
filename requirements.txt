@@ -8,3 +8,5 @@ lifelines
 scikit-survival
 plotly
 matplotlib
+
+statsmodels
