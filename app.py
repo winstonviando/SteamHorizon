@@ -17,6 +17,9 @@ import clusters
 import validate
 import lifttest
 import windows
+import calibration
+import optimizer
+import heterogeneity
 from glossary import render_glossary
 
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -33,6 +36,37 @@ def df_key(df: pd.DataFrame) -> str:
     hashed = pd.util.hash_pandas_object(df, index=True).to_numpy().tobytes()
     schema = "|".join(map(str, df.columns)).encode("utf-8")
     return hashlib.sha256(schema + hashed).hexdigest()
+
+
+@st.cache_resource(max_entries=5, show_spinner="Training 4 models x 3 horizons and fitting survival models...")
+def get_models(key: str, test_size: float, seed: int, _df: pd.DataFrame):
+    rb = core.train_regressors(_df, test_size=test_size, seed=seed)
+    sb = core.fit_survival(_df, test_size=test_size, seed=seed)
+    return rb, sb
+
+
+@st.cache_resource(max_entries=2, show_spinner="Separating routine patches from update-style months (about 10 seconds)...")
+def get_effects(upload_id: str, _raw: pd.DataFrame):
+    return optimizer.derive_effects(calibrated_sustain(upload_id, _raw), get_panel(upload_id, _raw), raw=_raw)
+
+
+@st.cache_data(max_entries=2, show_spinner="Reading each game's price, reviews and DLC...")
+def get_game_facts(upload_id: str, _raw: pd.DataFrame):
+    r = _raw.copy()
+    r.columns = [str(c).strip().lstrip("\ufeff").lower() for c in r.columns]
+    r = r.reset_index(drop=True)
+    rel = pd.to_datetime(r.get("release_date"), errors="coerce")
+    price = []
+    for v, x in zip(r.get("price_history", [None] * len(r)), rel):
+        try:
+            price.append(core._parse_price_history(core._price_json_to_pairs(v, x))[0] if isinstance(v, str) else np.nan)
+        except Exception:
+            price.append(np.nan)
+    aid = r["pp_id"] if "pp_id" in r.columns else r.get("app_id", pd.Series(np.arange(len(r))))
+    gen = r["genre"].map(lambda g: g if g in core.GENRES else core._map_genre(g)) if "genre" in r.columns else pd.Series([None] * len(r))
+    return pd.DataFrame({"app_id": pd.to_numeric(aid, errors="coerce"), "price": price,
+                         "pos": pd.to_numeric(r.get("positive_review_pct"), errors="coerce"),
+                         "dlc": pd.to_numeric(r.get("dlc_count"), errors="coerce"), "genre": gen})
 
 
 @st.cache_data(max_entries=2, show_spinner="Reading each game's full monthly history...")
@@ -57,6 +91,23 @@ def get_forecaster(upload_id: str, _raw: pd.DataFrame):
 @st.cache_resource(max_entries=2, show_spinner="Fitting the long-term model and backtesting on real multi-year histories (about 30 seconds)...")
 def get_sustain(upload_id: str, _raw: pd.DataFrame):
     return sustain.Sustain.fit(_raw, get_panel(upload_id, _raw))
+
+
+@st.cache_data(max_entries=2, show_spinner="Measuring how far the patch and sale effects overshoot similar real games (about 1 minute)...")
+def get_calibration(upload_id: str, _raw: pd.DataFrame, r_patch0: float):
+    return calibration.derive(get_panel(upload_id, _raw), _raw, r_patch0)
+
+
+def calibrated_sustain(upload_id: str, raw: pd.DataFrame):
+    """Fitted planner with cautious scales measured on the active dataset (fallbacks only if too small)."""
+    sus_ = get_sustain(upload_id, raw)
+    sus_.set_calibration(get_calibration(upload_id, raw, float(sus_.r_patch[0])))
+    return sus_
+
+
+@st.cache_data(max_entries=2, show_spinner="Testing whether patch and sale effects differ by genre, play mode, price tier and patching frequency (about 1 minute)...")
+def get_het(upload_id: str, _raw: pd.DataFrame):
+    return heterogeneity.run(get_panel(upload_id, _raw), _raw)
 
 
 @st.cache_data(max_entries=2, show_spinner="Grouping games into clusters...")
@@ -116,6 +167,10 @@ def card(c: dict):
 with st.sidebar:
     st.title("🎮 SteamHorizon")
     st.caption("Steam indie games: baseline decay by game type, patch and sale lifts over time, and a sustain planner.")
+    test_size = st.slider(
+        "Test split (tabs 8-10)", 0.10, 0.40, 0.20, 0.05,
+        help="Share of games hidden from the launch-forecast and survival models while they learn. They are scored on these hidden games so the results are honest.",
+    )
     seed = st.number_input(
         "Random seed", 0, 9999, 42, 1,
         help="Keeps the randomness fixed so you get the same results every run.",
@@ -130,13 +185,17 @@ st.session_state.setdefault("upload_id", None)
 st.session_state.setdefault("raw", None)
 st.session_state.setdefault("messages", [])
 
-(tab1, tabC, tab5, tabV, tab7, tab6) = st.tabs([
+(tab1, tabC, tab5, tabV, tab7, tab6, tabO, tab2, tab3, tab4) = st.tabs([
     "1 · Data",
     "2 · Launch & Baseline Clusters",
     "3 · Patch & Sale Impact",
     "4 · How accurate are the effects?",
     "5 · Long-term Sustain Planner",
     "6 · 3-Month Scenario Planner",
+    "7 · What-if & Optimal Schedule",
+    "8 · Launch forecast (month 6)",
+    "9 · Survival & stagnancy",
+    "10 · Launch advisor",
 ])
 
 # ================================================================== TAB 1
@@ -185,7 +244,8 @@ with tab1:
     if df is None:
         st.info("Upload your CSV or generate the synthetic dataset to begin.")
         render_glossary("data")
-        for _tab, _key in ((tab5, "panel"), (tab6, "planner"), (tab7, "sustain")):
+        for _tab, _key in ((tab5, "panel"), (tab6, "planner"), (tab7, "sustain"), (tabO, "sustain"),
+                           (tab2, "forecast"), (tab3, "survival"), (tab4, "advisor")):
             with _tab:
                 st.info("Load a dataset in Tab 1 first.")
                 render_glossary(_key)
@@ -630,7 +690,7 @@ with tab7:
     else:
         uid7 = st.session_state.upload_id or "raw"
         try:
-            sus = get_sustain(uid7, raw7)
+            sus = calibrated_sustain(uid7, raw7)
         except Exception as e:
             sus = None
             st.error(f"Could not fit the long-term model: {e}")
@@ -661,12 +721,12 @@ with tab7:
             st.markdown("### 1 · What is one patch or sale worth?")
             area_p = float(np.sum(np.expm1(sus.r_patch)))
             def _sale_area(days):
-                return float(np.sum(np.expm1(sus.r_sale * min(days, 30) / 30.0)))
+                return float(np.sum(np.expm1(sus.r_sale * min(days / sustain.DAYS_PER_MONTH, 1.0))))
             c = st.columns(3)
             c[0].metric("One patch (cautious to model)",
-                        f"+{100 * area_p * sustain.CAUTIOUS_PATCH:.0f}% to +{100 * area_p:.0f}%",
+                        f"+{100 * area_p * sus.cal_patch:.0f}% to +{100 * area_p:.0f}%",
                         help="Share of a month's players, added up over the ~3 months it lasts. The model's estimate is the upper end; "
-                             "when compared with similar real games at the single-month level the lift came out about 3/4 as large, which is the lower end; the typical lift over a window is in 3b below and in Tab 4. "
+                             f"when compared with similar real games at the single-month level the lift came out about {sus.cal_patch:.0%} as large on this dataset, which is the lower end; the typical lift over a window is in 3b below and in Tab 4. "
                              "Months with several patches are worth more than a single bug-fix patch.")
             c[1].metric("A 14-day sale", f"+{100 * _sale_area(14):.0f}% of a month's players")
             c[2].metric("A 30-day sale", f"+{100 * _sale_area(30):.0f}% of a month's players")
@@ -737,8 +797,8 @@ with tab7:
                 pt, sl = sus.plan(years7, ppy, spy, sd7)
                 base7 = sus.simulate(state7, zp, zs, use_cad)
                 plan7 = sus.simulate(state7, pt, sl, use_cad)
-                plan7c = sus.simulate(state7, pt, sl, use_cad, sustain.CAUTIOUS_PATCH, True)
-                base7c = sus.simulate(state7, zp, zs, use_cad, sustain.CAUTIOUS_PATCH, True)
+                plan7c = sus.simulate(state7, pt, sl, use_cad, sus.cal_patch, True)
+                base7c = sus.simulate(state7, zp, zs, use_cad, sus.cal_patch, True)
                 hx = list(range(0, 12 * years7 + 1))
                 fig = go.Figure()
                 if info7.get("history") is not None:
@@ -774,7 +834,7 @@ with tab7:
                 n3.metric(f"Cautious: chance above minimum in {years7} yr, stop", f"{100 * sus.prob_above(ln_bc, 12 * years7, thr7, bool(use_cad)):.0f}%")
                 n4.metric(f"Cautious: chance above minimum in {years7} yr, routine", f"{100 * sus.prob_above(ln_pc, 12 * years7, thr7, bool(use_cad)):.0f}%")
                 st.caption("The solid line is the typical case with the model's patch effect (log scale); the dotted line uses a cautious patch effect "
-                           "(patches at 3/4 of the model's, long sales at about 3/4 and little carry-over into the next month, which is what similar real games showed). The truth is probably between the two lines. "
+                           f"(patches at {sus.cal_patch:.0%} of the model's, long sales at {sus.cal_sale_long:.0%} and sale carry-over into the next month at {sus.cal_sale_carry:.0%}, measured against similar real games in this dataset). The truth is probably between the two lines. "
                            "The band is where 8 of 10 similar games ended up in the backtest. "
                            "'Typical life' is when the typical-case line first crosses your minimum.")
 
@@ -801,9 +861,9 @@ with tab7:
                 # ---- 4. strategy table
                 st.markdown("### 4 · Which routine is worth the work?")
                 cautious = st.checkbox("Use the cautious patch effect for the recommendation", value=True, key="t7_caut",
-                                       help="On: patches count for 3/4 of the model's estimate, sales of half a month or more for about 3/4, and sale carry-over into the next month is cut. The cheapest-routine answer then does not lean on the optimistic end.")
+                                       help=f"On: patches count for {sus.cal_patch:.0%} of the model's estimate, sales of half a month or more for {sus.cal_sale_long:.0%}, and sale carry-over into the next month is cut to {sus.cal_sale_carry:.0%} (all measured on this dataset{'' if sus.cal_from_data else '; some use built-in defaults because the sample was small'}). The cheapest-routine answer then does not lean on the optimistic end.")
                 grid_m = sus.strategy_grid(state7, years7, float(thr7), float(wkp), float(wks), int(sd7), bool(use_cad))
-                grid_c = sus.strategy_grid(state7, years7, float(thr7), float(wkp), float(wks), int(sd7), bool(use_cad), sustain.CAUTIOUS_PATCH, True)
+                grid_c = sus.strategy_grid(state7, years7, float(thr7), float(wkp), float(wks), int(sd7), bool(use_cad), sus.cal_patch, True)
                 grid = (grid_c if cautious else grid_m).copy()
                 grid["Chance at end (model estimate)"] = grid_m["Chance above threshold at end"].values
                 grid["Chance at end (cautious)"] = grid_c["Chance above threshold at end"].values
@@ -869,6 +929,578 @@ with tab7:
                 "and a patch is counted the same whether it is a big update or a hotfix."
             )
     render_glossary("sustain")
+
+# models for tabs 8-10 are trained lazily (and cached)
+rb = sb = None
+models_err = ""
+try:
+    rb, sb = get_models(df_key(df), float(test_size), int(seed), df)
+except Exception as e:
+    models_err = f"{e}. Check that the dataset has enough valid games in each genre and that all project dependencies are installed."
+res = rb.results if rb is not None else None
+
+# ================================================================== OPTIMIZER TAB
+with tabO:
+    st.subheader("What-if simulator and optimal update / sale schedule")
+    st.caption(
+        "Pick a game (or type your own numbers), then either test a schedule you have in mind (A) or let the tool search for the "
+        "best one under your limits (B). Every number comes from the same planner as Tab 5: the baseline decay, plus the fading bumps from "
+        "patches and sales, each shown two ways: **model** (as fitted) and **cautious** (scaled down by how much similar real games fell short)."
+    )
+    raw_o = st.session_state.raw
+    if not panel.supports_panel(raw_o):
+        st.info("This tab needs the **raw scrape** with each game's full monthly history (see Tab 1).")
+    else:
+        uid_o = st.session_state.upload_id or "raw"
+        try:
+            sus_o = calibrated_sustain(uid_o, raw_o)
+            eff_o = get_effects(uid_o, raw_o)
+            facts_o = get_game_facts(uid_o, raw_o)
+        except Exception as e:
+            sus_o = None
+            st.error(f"Could not prepare the optimizer: {e}")
+        if sus_o is not None:
+            with st.expander("What the optimizer knows, and what it does not", expanded=False):
+                st.markdown(
+                    f"- **Patches:** a month with 1 patch is a routine fix, a month with 2 or more is update-style ({eff_o.source}). "
+                    "A 3rd or 4th patch in the same month costs effort but adds no modelled lift.\n"
+                    f"- **Sales:** lift scales with the share of the month on sale. Cautious view uses {sus_o.cal_sale_long:.0%} for sales of half a month or more "
+                    f"and {sus_o.cal_sale_carry:.0%} for carry-over into the next month"
+                    f"{'' if sus_o.cal_from_data else ' (some of these are built-in defaults because the sample was too small to measure them)'}.\n"
+                    f"- **Cautious patch scale:** {sus_o.cal_patch:.0%} of the model's effect, measured on this dataset (Tab 4).\n"
+                    "- **Price and reviews:** the data has no clean estimate of what a price cut or better reviews do to players, so they only move the "
+                    "risk-zone check below, not the player forecast.\n"
+                    "- **Not modelled:** the scale of a patch beyond 'routine vs update-style', platform-wide events, revenue and margin. "
+                    "Ranges are the backtest's 10th-90th percentile, so they are wide on purpose."
+                )
+                for n_ in eff_o.notes:
+                    st.caption(n_)
+                if len(sus_o.cal_detail):
+                    st.dataframe(sus_o.cal_detail.round(2), hide_index=True, width="stretch")
+
+            st.markdown("### 1 · The game")
+            mode_o = st.radio("Start from", ["A game in my data", "My own numbers"], horizontal=True, key="to_mode")
+            state_o, info_o, prof_o = None, None, None
+            if mode_o == "A game in my data":
+                gl_o = sus_o.games()
+                if gl_o.empty:
+                    st.info("No game in the file has recent data to start from.")
+                else:
+                    lab_o = st.selectbox("Game", gl_o.label.tolist(), key="to_game")
+                    row_o = gl_o[gl_o.label == lab_o].iloc[0]
+                    state_o, info_o = sus_o.state_for_game(row_o["g"])
+                    k_ = st.columns(5)
+                    k_[0].metric("Players now", f"{state_o['ccu']:,.0f}")
+                    k_[1].metric("Age", f"{state_o['age']} months")
+                    k_[2].metric("Genre", state_o["genre"].replace("_", " "))
+                    k_[3].metric("Patch months, last 12", f"{info_o['patch_months_12']}")
+                    k_[4].metric("Sale days, last 12", f"{info_o['sale_days_12']:.0f}")
+                    pid_ = int(str(lab_o).rsplit("(", 1)[-1].rstrip(")"))
+                    fr_ = facts_o[facts_o["app_id"] == pid_]
+                    gen_med = facts_o[facts_o["genre"] == state_o["genre"]]
+                    cur_g = gl_o[gl_o["genre"] == state_o["genre"]]["ccu"]
+                    prof_o = {
+                        "pos": float(fr_["pos"].iloc[0]) if len(fr_) and pd.notna(fr_["pos"].iloc[0]) else 75.0,
+                        "dlc": float(fr_["dlc"].iloc[0]) if len(fr_) and pd.notna(fr_["dlc"].iloc[0]) else 0.0,
+                        "price": float(fr_["price"].iloc[0]) if len(fr_) and pd.notna(fr_["price"].iloc[0]) else 0.0,
+                        "price_med": float(gen_med["price"].median()) if len(gen_med) and gen_med["price"].notna().any() else 0.0,
+                        "tier": int(state_o["ccu"] >= float(cur_g.median())) if len(cur_g) else 1,
+                        "recent_patch_months": float(np.sum(state_o["hist_patch"][-3:])),
+                    }
+            else:
+                a1, a2, a3 = st.columns(3)
+                ccu_o = a1.number_input("Players now (monthly average)", 10, 5_000_000, 1000, 50, key="to_ccu")
+                age_o = a2.number_input("Game age (months)", 3, 240, 24, 1, key="to_age")
+                gen_o = a3.selectbox("Genre", core.GENRES, key="to_gen")
+                b1, b2 = st.columns(2)
+                p12_o = b1.slider("Patch months in the last 12", 0, 12, 4, key="to_p12")
+                s12_o = b2.slider("Days on sale in the last 12 months", 0, 120, 14, key="to_s12")
+                state_o = sus_o.state_manual(ccu_o, age_o, gen_o, p12_o, s12_o)
+                pos_o, price_o, pmed_o, dlc_o = 75, 0.0, 0.0, 0
+                with st.expander("Optional: details for the risk-zone check"):
+                    z1, z2, z3, z4 = st.columns(4)
+                    pos_o = z1.slider("Positive reviews %", 0, 100, 75, key="to_pos")
+                    price_o = z2.number_input("Price (USD)", 0.0, 200.0, 14.99, 0.5, key="to_price")
+                    pmed_o = z3.number_input("Typical price in this genre (USD)", 0.0, 200.0, 14.99, 0.5, key="to_pmed")
+                    dlc_o = z4.number_input("DLC count", 0, 50, 0, 1, key="to_dlc")
+                prof_o = {"pos": float(pos_o), "dlc": float(dlc_o), "price": float(price_o), "price_med": float(pmed_o),
+                          "tier": 1, "recent_patch_months": float(p12_o) / 4.0}
+
+            if state_o is not None:
+                st.markdown("### 2 · What counts as 'still alive'")
+                t1, t2, t3, t4 = st.columns(4)
+                tau_default = int(max(10, round(0.2 * state_o["ccu"], -1)))
+                tau_o = t1.number_input("Minimum players you need (τ)", 1, 5_000_000, tau_default, 10,
+                                        key=f"to_tau_{state_o['ccu']:.0f}_{state_o['age']}",
+                                        help="Used for the chance of staying above this level at the end of the horizon. Default: 20% of today's players.")
+                wpb = t2.number_input("Dev weeks per patch", 0.1, 52.0, 2.0, 0.5, key="o_wp")
+                wsb = t3.number_input("Dev weeks per sale", 0.1, 52.0, 0.5, 0.1, key="o_ws")
+                t4.caption("Chance = share of similar real games whose backtest miss, added to this plan's expected level, still ends at or above τ.")
+                tabs_o = st.tabs(["A · What-if simulator", "B · Find the optimal schedule"])
+
+                # ------------------------------------------------------------------ A
+                with tabs_o[0]:
+                    c1, c2, c3, c4 = st.columns(4)
+                    H_a = c1.slider("Horizon (months)", 1, 24, 12, key="oa_H")
+                    pm_a = c2.slider("Patches per month", 0, 4, 1, key="oa_pm")
+                    sd_a = c3.slider("Days on sale, in a sale month", 0, 30, 14, key="oa_sd")
+                    ev_a = c4.slider("Sale every N months (0 = never)", 0, 12, 4, key="oa_ev")
+                    pat0 = np.full(H_a, pm_a, int)
+                    sal0 = np.zeros(H_a)
+                    pat_a, sal_a = pat0, sal0
+                    if ev_a > 0 and sd_a > 0:
+                        sal0[np.arange(ev_a - 1, H_a, ev_a)] = sd_a
+                    with st.expander("Edit the plan month by month (optional)"):
+                        ed0 = pd.DataFrame({"Month": np.arange(1, H_a + 1), "Patches": pat0, "Sale days": sal0.astype(int)})
+                        ed = st.data_editor(ed0, hide_index=True, width="stretch", disabled=["Month"],
+                                            key=f"oa_ed_{H_a}_{pm_a}_{sd_a}_{ev_a}",
+                                            column_config={"Patches": st.column_config.NumberColumn(min_value=0, max_value=4, step=1),
+                                                           "Sale days": st.column_config.NumberColumn(min_value=0, max_value=30, step=1)})
+                        pat_a = np.clip(ed["Patches"].fillna(0).to_numpy(int), 0, 4)
+                        sal_a = np.clip(ed["Sale days"].fillna(0).to_numpy(float), 0, 30)
+                    tg = st.toggle("Also test a price cut and better reviews (risk-zone check only)", value=False, key="oa_tg")
+                    pc_a, rg_a = 0.0, 0.0
+                    if tg:
+                        g1, g2 = st.columns(2)
+                        pc_a = g1.slider("Permanent price cut (%)", 0, 60, 20, 5, key="oa_pc")
+                        rg_a = g2.slider("Positive-review gain (points)", 0, 20, 5, 1, key="oa_rg")
+                        st.caption("These two levers do not change the player forecast (the data cannot separate them from everything else); they only change which risk zones the plan lands in.")
+                    W = optimizer.what_if(sus_o, state_o, eff_o, H_a, pat_a, sal_a, float(tau_o), prof_o, pc_a, rg_a)
+                    wp, ws = float(wpb), float(wsb)
+                    effort_a = optimizer.effort_weeks(pat_a, sal_a, wp, ws)
+                    cm, mm = W["views"]["cautious"], W["views"]["model"]
+                    m_ = st.columns(4)
+                    m_[0].metric("Extra player-months (cautious)", f"{cm['delta_pm']:+,.0f}", f"{cm['delta_pct']:+.1f}% vs doing nothing")
+                    m_[1].metric("Extra player-months (model)", f"{mm['delta_pm']:+,.0f}", f"{mm['delta_pct']:+.1f}%")
+                    m_[2].metric(f"Chance of ≥ {tau_o:,} players at month {H_a} (cautious)",
+                                 f"{100 * cm['p_plan']:.0f}%", f"{100 * (cm['p_plan'] - cm['p_base']):+.0f} pts vs nothing ({100 * cm['p_base']:.0f}%)")
+                    m_[3].metric("Dev effort", f"{effort_a:.1f} weeks", help=f"{wp:g} weeks per patch, {ws:g} per sale event (set above).")
+                    x = np.arange(1, H_a + 1)
+                    fig = go.Figure()
+                    fig.add_trace(go.Scatter(x=np.r_[x, x[::-1]], y=np.r_[cm["plan_high"], cm["plan_low"][::-1]], fill="toself",
+                                             fillcolor="rgba(47,111,219,0.12)", line=dict(width=0), name="Plan: 8 in 10 similar games", hoverinfo="skip"))
+                    fig.add_trace(go.Scatter(x=x, y=cm["plan"], name="Plan (cautious)", line=dict(color=PALETTE[0], width=3)))
+                    fig.add_trace(go.Scatter(x=x, y=mm["plan"], name="Plan (model)", line=dict(color=PALETTE[0], width=2, dash="dot")))
+                    fig.add_trace(go.Scatter(x=x, y=cm["base"], name="Do nothing", line=dict(color="#6b7280", width=3)))
+                    fig.add_hline(y=float(tau_o), line_dash="dash", line_color=PALETTE[4], annotation_text="your minimum")
+                    fig.update_layout(height=380, margin=dict(t=20, b=10), xaxis_title="Months from now", yaxis_title="Average players", legend=dict(orientation="h", y=-0.2))
+                    st.plotly_chart(fig, width="stretch")
+                    if "zones" in W:
+                        zr = pd.DataFrame(W["zones"]).T
+                        zr["Projected drop by month " + str(H_a)] = zr.pop("drop_pct").map("{:+.0f}%".format)
+                        for zc in ("Quality", "Content", "Pricing"):
+                            zr[zc] = zr[zc].map(lambda v: "⚠ in zone" if v else "clear")
+                        st.markdown("**Risk zones** (advisor rules from Tab 10, applied to the horizon instead of months 1-6)")
+                        st.dataframe(zr[["Projected drop by month " + str(H_a), "Quality", "Content", "Pricing"]], width="stretch")
+                    st.dataframe(W["table"].round(0), hide_index=True, width="stretch")
+
+                # ------------------------------------------------------------------ B
+                with tabs_o[1]:
+                    st.markdown("**Limits**")
+                    r1 = st.columns(4)
+                    H_b = r1[0].radio("Horizon (months)", [3, 6, 12], index=1, horizontal=True, key="ob_H")
+                    mpm = r1[1].slider("Max patches in one month", 0, 4, 2, key="ob_mpm",
+                                       help="Only 0, 1 and 2+ differ in effect: a 3rd or 4th patch in one month adds effort but no modelled lift, so the search never uses more than 2.")
+                    mtp = r1[2].slider("Max patches in total", 0, 24, 6, key="ob_mtp")
+                    pcd = r1[3].slider("Months between patch months", 0, 3, 0, key="ob_pcd", help="0 = patch months can be back to back.")
+                    r2 = st.columns(4)
+                    msd = r2[0].slider("Max sale days in one month", 0, 30, 14, key="ob_msd")
+                    mse = r2[1].slider("Max number of sales", 0, 12, 2, key="ob_mse")
+                    scd = r2[2].slider("Months between sales", 0, 3, 1, key="ob_scd",
+                                       help="Steam asks for about 28 days between two discounts, so by default a sale month must be followed by at least one month without a sale.")
+                    pen = r2[3].number_input("Cost per sale day (player-months)", 0.0, 100000.0, 0.0, 1.0, key="ob_pen",
+                                             help="Optional penalty for discounting, in the same units as the objective. 0 = ignore.")
+                    r3 = st.columns(2)
+                    cap_on = r3[0].checkbox("Limit total dev weeks (uses the weeks per patch / sale set above)", value=False, key="ob_capon")
+                    cap = r3[1].number_input("Max dev weeks", 0.0, 500.0, 8.0, 0.5, key="ob_cap", disabled=not cap_on)
+                    r4 = st.columns(2)
+                    obj_b = r4[0].radio("Objective", list(optimizer.OBJECTIVES), format_func=optimizer.OBJECTIVES.get, key="ob_obj")
+                    view_b = r4[1].radio("Search using", ["cautious", "model"], horizontal=True, key="ob_view",
+                                         help="Cautious scales patches and sales down to what similar real games showed, so the answer does not lean on the optimistic end. Both views are always reported.")
+                    cons = optimizer.Constraints(horizon=int(H_b), max_patches_month=int(mpm), max_total_patches=int(mtp), patch_cooldown=int(pcd),
+                                                 max_sale_days_month=int(msd), max_sale_events=int(mse), sale_cooldown=int(scd),
+                                                 discount_penalty=float(pen), max_dev_weeks=float(cap) if cap_on else float("inf"),
+                                                 w_patch=float(wpb), w_sale=float(wsb))
+                    sig = (state_o["ccu"], state_o["age"], state_o["genre"], float(tau_o), obj_b, view_b, tuple(vars(cons).values()))
+                    if st.button("Find the optimal schedule", type="primary", key="ob_go"):
+                        with st.spinner("Searching schedules..."):
+                            st.session_state["ob_res"] = (sig, optimizer.optimize(sus_o, state_o, eff_o, cons, obj_b, view_b, float(tau_o)))
+                    got = st.session_state.get("ob_res")
+                    if got is None:
+                        st.info("Set your limits and press the button.")
+                    else:
+                        if got[0] != sig:
+                            st.warning("The inputs changed since this result was computed. Press the button again to refresh.")
+                        R = got[1]
+                        names = ["Recommended"] + list(R["alternatives"])
+                        pick = st.radio("Show", names, horizontal=True, key="ob_pick")
+                        sch = R["best"] if pick == "Recommended" else R["alternatives"][pick]
+                        vm, vc = sch["views"]["model"], sch["views"]["cautious"]
+                        mm_ = st.columns(5)
+                        mm_[0].metric("Extra player-months (cautious)", f"{vc['delta_pm']:+,.0f}")
+                        mm_[1].metric("Extra player-months (model)", f"{vm['delta_pm']:+,.0f}")
+                        mm_[2].metric(f"Chance ≥ {tau_o:,} at the end (cautious)", f"{100 * vc['p_end']:.0f}%", f"{100 * (vc['p_end'] - vc['p_base']):+.0f} pts")
+                        mm_[3].metric("Dev effort", f"{sch['effort']:.1f} weeks")
+                        mm_[4].metric("Patches / sales", f"{sch['total_patches']} / {sch['sale_events']}")
+                        cal_t = optimizer.calendar(sus_o, state_o, eff_o, sch, float(tau_o))
+                        xs = cal_t["Month"].to_numpy()
+                        fg = go.Figure()
+                        fg.add_trace(go.Bar(x=xs, y=cal_t["Patches"], name="Patches", marker_color=PALETTE[0], yaxis="y2", opacity=0.55))
+                        fg.add_trace(go.Bar(x=xs, y=cal_t["Sale days"] / 30.0, name="Sale days / 30", marker_color=PALETTE[1], yaxis="y2", opacity=0.55))
+                        fg.add_trace(go.Scatter(x=xs, y=cal_t["With plan (cautious)"], name="With plan (cautious)", line=dict(color=PALETTE[0], width=3)))
+                        fg.add_trace(go.Scatter(x=xs, y=cal_t["With plan (model)"], name="With plan (model)", line=dict(color=PALETTE[0], dash="dot", width=2)))
+                        fg.add_trace(go.Scatter(x=xs, y=cal_t["Do nothing (cautious)"], name="Do nothing", line=dict(color="#6b7280", width=3)))
+                        fg.update_layout(height=380, margin=dict(t=20, b=10), barmode="group", xaxis_title="Months from now", yaxis_title="Average players",
+                                         yaxis2=dict(overlaying="y", side="right", title="Actions", range=[0, 4], showgrid=False),
+                                         legend=dict(orientation="h", y=-0.2))
+                        st.plotly_chart(fg, width="stretch")
+                        st.markdown("**Action calendar**")
+                        st.dataframe(cal_t.round(0), hide_index=True, width="stretch")
+                        st.download_button("Download the calendar (CSV)", cal_t.round(1).to_csv(index=False).encode(), "schedule.csv", "text/csv", key="ob_dl")
+                        rows_ = []
+                        for nm, s_ in [("Recommended", R["best"])] + list(R["alternatives"].items()):
+                            rows_.append({"Plan": nm, "Patches": s_["total_patches"], "Sales": s_["sale_events"], "Dev weeks": s_["effort"],
+                                          "Extra player-months (cautious)": s_["views"]["cautious"]["delta_pm"], "Extra player-months (model)": s_["views"]["model"]["delta_pm"],
+                                          "Chance at end (cautious) %": 100 * s_["views"]["cautious"]["p_end"],
+                                          "Per dev-week (cautious)": s_["views"]["cautious"]["delta_pm"] / s_["effort"] if s_["effort"] > 0 else np.nan})
+                        st.markdown("**Alternatives** (Low effort = best return per dev-week; Balanced = cheapest plan with at least 80% of the best gain; Maximum growth = the best gain)")
+                        st.dataframe(pd.DataFrame(rows_).round(1), hide_index=True, width="stretch")
+                        fr = R["frontier"]
+                        if len(fr) > 1:
+                            ff = px.line(fr, x="effort", y="gain_p" if R["objective"] == "survival" else "gain_pm", markers=True,
+                                         labels={"effort": "Dev weeks", "gain_pm": "Extra player-months", "gain_p": "Extra chance at the end"},
+                                         title="What more effort buys (best plan for each effort level)")
+                            ff.update_layout(height=300, margin=dict(t=50, b=10))
+                            st.plotly_chart(ff, width="stretch")
+                        st.caption(f"Searched {R['n_states']:,} candidate schedules with a beam search that keeps the last three months' actions in its state, so lagged carry-over is respected. "
+                                   "Checked against exhaustive search on small horizons (identical answers). Ranges and chances use the same backtest errors as Tab 5; they are wide, so treat the gain as a direction, not a promise.")
+    render_glossary("sustain")
+
+# ================================================================== LAUNCH FORECAST TAB
+with tab2:
+    if rb is None:
+        st.error(f"Model training failed: {models_err}")
+    else:
+        st.subheader("Dynamic Progressive Forecast Engine (H1 → H2 → H3)")
+        st.caption(
+            f"Target: ln(M6+1), inverted to raw CCU. Same {int(test_size * 100)}% hold-out for every model/horizon. "
+            "Metrics are on the raw CCU scale. The genre reference (tier cut-offs) is learned from the training games only, so nothing from the hold-out leaks in."
+        )
+        st.info(
+            f"**What 'Accuracy %' means here:** 100 minus the *median* absolute percentage error on the {int(test_size * 100)}% of games the models never saw "
+            f"(basis: {core.ACCURACY_BASIS}). It is a typical-game number. The mean-based MAPE column is much larger because a handful of tiny games "
+            "have huge percentage errors, so read both. This answers 'how well can month 6 be predicted from launch months 1-3', "
+            "which is a different question from how accurately the patch and sale effects are estimated (Tab 4)."
+        )
+
+        best = res.sort_values("Accuracy %", ascending=False).iloc[0]
+        b = st.columns(3)
+        b[0].metric("Best model overall", f"{best.Model} · {best.Horizon}")
+        b[1].metric("Best accuracy", f"{best['Accuracy %']:.1f}%")
+        same_model = res[res.Model == best.Model].set_index("Horizon")["Accuracy %"]
+        b[2].metric("H1 → H3 gain (best model)", f"{same_model['H3'] - same_model['H1']:+.1f} pts")
+
+        show = res.copy()
+        show["Horizon"] = show["Horizon"].map(HORIZON_LABELS)
+        st.markdown("**Model comparison**")
+        st.dataframe(
+            show.style.format(
+                {"MAE": "{:,.2f}", "RMSE": "{:,.2f}", "MAPE": "{:,.2f}", "Accuracy %": "{:,.2f}", "dA %": "{:+,.2f}"},
+                na_rep="-",
+            ).background_gradient(subset=["Accuracy %"], cmap="Greens"),
+            width="stretch",
+            hide_index=True,
+        )
+        st.caption("dA % = accuracy gain versus the previous horizon (H2 vs H1, H3 vs H2).")
+
+        c1, c2 = st.columns(2)
+        with c1:
+            fig = px.bar(
+                res, x="Model", y="Accuracy %", color="Horizon", barmode="group",
+                color_discrete_sequence=PALETTE, text=res["Accuracy %"].round(1),
+                title="Accuracy % across horizons",
+            )
+            fig.update_layout(height=420, yaxis_range=[0, 100], margin=dict(t=50))
+            st.plotly_chart(fig, width="stretch")
+        with c2:
+            s1, s2 = st.columns(2)
+            sel_m = s1.selectbox("Model", core.MODELS, index=core.MODELS.index(best.Model), key="sc_m")
+            sel_h = s2.selectbox("Horizon", core.HORIZONS, index=core.HORIZONS.index(best.Horizon), key="sc_h")
+            p = rb.predictions.query("Model == @sel_m and Horizon == @sel_h").copy()
+            p["Volume tier"] = p["tier"].map({1: "High", 0: "Low"})
+            p["actual_p1"] = p["actual"].clip(lower=0) + 1
+            p["pred_p1"] = p["predicted"].clip(lower=0) + 1
+            fig = px.scatter(
+                p, x="actual_p1", y="pred_p1", color="Volume tier", hover_data=["genre"],
+                log_x=True, log_y=True, opacity=0.7, color_discrete_sequence=PALETTE,
+                labels={"actual_p1": "Actual M6 CCU (+1, log)", "pred_p1": "Predicted M6 CCU (+1, log)"},
+                title=f"Actual vs predicted · {sel_m} · {sel_h}",
+            )
+            lim = [p[["actual_p1", "pred_p1"]].min().min(), p[["actual_p1", "pred_p1"]].max().max()]
+            fig.add_trace(go.Scatter(x=lim, y=lim, mode="lines", line=dict(dash="dash", color="#888"), name="Perfect fit"))
+            fig.update_layout(height=380, margin=dict(t=50))
+            st.plotly_chart(fig, width="stretch")
+        render_glossary("forecast")
+
+# ================================================================== SURVIVAL TAB
+with tab3:
+    if rb is None:
+        st.error(f"Model training failed: {models_err}")
+    else:
+        st.subheader("Survival Analysis & Stagnancy Detection")
+        st.caption("Event = CCU drops below τ = max(10, 5% of M1) in any of months 1-6 (otherwise right-censored at 6).")
+        km = sb.km_data
+        ev = st.columns(3)
+        ev[0].metric("Games hitting inactive event", f"{int(km.event.sum()):,} ({km.event.mean() * 100:.1f}%)")
+        ev[1].metric("Cox PH C-index (held-out games)", f"{sb.cox_cindex_test:.3f}" if sb.cox_cindex_test is not None else "n/a",
+                     help=f"In-sample (training games) value: {sb.cox_cindex:.3f}. The held-out number is the honest one.")
+        ev[2].metric(
+            "RSF C-index / IBS",
+            f"{sb.rsf_cindex:.3f} / {sb.ibs:.3f}" if sb.rsf_cindex is not None and sb.ibs is not None
+            else (f"{sb.rsf_cindex:.3f} / n/a" if sb.rsf_cindex is not None else "n/a"),
+        )
+        for n in sb.notes:
+            st.warning(n)
+        late_c = "n/a" if sb.cox_cindex_late is None else f"{sb.cox_cindex_late:.2f}"
+        late_r = "n/a" if sb.rsf_cindex_late is None else f"{sb.rsf_cindex_late:.2f}"
+        st.warning(
+            "**Look-ahead caution.** The covariates use months 1-3, but a game can already go inactive in months 2-3, so part of the "
+            "ranking skill is just 'it already dropped'. Scoring only held-out games that were still alive after month 3 gives "
+            f"**Cox {late_c}** and **RSF {late_r}** (0.5 = no better than a coin flip). Read the headline C-index as 'how well launch size separates "
+            "games that fade immediately', not as long-run survival skill."
+        )
+
+        strat = st.radio("Kaplan-Meier stratified by", ["Volume tier", "Genre", "Genre × tier"], horizontal=True)
+        if strat == "Volume tier":
+            groups = {("High volume" if t == 1 else "Low volume"): km[km.tier == t] for t in (1, 0)}
+        elif strat == "Genre":
+            groups = {g: km[km.genre == g] for g in core.GENRES}
+        else:
+            groups = {
+                f"{g} · {'High' if t else 'Low'}": km[(km.genre == g) & (km.tier == t)]
+                for g in core.GENRES for t in (1, 0)
+            }
+        fig = go.Figure()
+        for i, (name, sub_df) in enumerate(groups.items()):
+            if len(sub_df) < 5:
+                continue
+            c = core.km_curve(sub_df["T"], sub_df["event"])
+            fig.add_trace(
+                go.Scatter(
+                    x=c.month, y=c.S, mode="lines+markers", name=f"{name} (n={len(sub_df)})",
+                    line=dict(
+                        shape="hv",
+                        color=PALETTE[i % len(PALETTE)],
+                        dash="dot" if strat == "Genre × tier" and "Low" in name else "solid",
+                    ),
+                )
+            )
+        fig.update_layout(
+            height=420, xaxis_title="Month since launch", yaxis_title="Survival probability S(t)",
+            yaxis_range=[0, 1.02], margin=dict(t=30),
+        )
+        st.plotly_chart(fig, width="stretch")
+
+        c1, c2 = st.columns([1.2, 1])
+        with c1:
+            st.markdown("**Cox proportional hazards**")
+            cs = sb.cox_summary.copy()
+            cs["Significant (p<0.05)"] = np.where(cs["p-value"] < 0.05, "✓", "")
+            st.dataframe(
+                cs.style.format(
+                    {"Hazard Ratio": "{:.3f}", "HR lower 95%": "{:.3f}", "HR upper 95%": "{:.3f}", "p-value": "{:.4f}"}
+                ),
+                width="stretch",
+                height=420,
+            )
+            ref_genre = sorted(core.GENRES)[0] if getattr(core, "GENRES", None) else "Action_Roguelike"
+            st.caption(
+                "HR > 1 = higher risk of going inactive. Continuous covariates (including `discount_count` and "
+                "`max_discount_pct` derived from `price_history`, plus `update_count` from `patch_dates`) are z-scored "
+                f"(HR per +1 SD); genre dummies are relative to {ref_genre}."
+            )
+        with c2:
+            tstar = core.stagnancy_horizon(df)
+            sd_ = pd.DataFrame({"genre": df.genre, "Stagnancy month t*": tstar})
+            fig = px.box(
+                sd_, x="genre", y="Stagnancy month t*", color="genre", points="all",
+                color_discrete_sequence=PALETTE, title="Stagnancy horizon t* by genre",
+            )
+            fig.update_layout(
+                height=340, showlegend=False, margin=dict(t=50), xaxis_title=None,
+                yaxis=dict(dtick=1, range=[1.5, 6.5]),
+            )
+            st.plotly_chart(fig, width="stretch")
+            med = sd_.groupby("genre")["Stagnancy month t*"].agg(["median", "mean"]).round(2)
+            st.dataframe(med.rename(columns={"median": "Median t*", "mean": "Mean t*"}), width="stretch")
+        render_glossary("survival")
+
+# ================================================================== ADVISOR TAB
+with tab4:
+    if rb is None:
+        st.error(f"Model training failed: {models_err}")
+    else:
+        st.subheader("Single-Game Simulator & Prescriptive Business Advisor")
+        best_h3 = res[res.Horizon == "H3"].sort_values("Accuracy %", ascending=False).iloc[0].Model
+        i1, i2, i3 = st.columns(3)
+        with i1:
+            genre = st.selectbox("Genre", core.GENRES)
+            m1 = st.number_input("Month 1 CCU (M1)", 1, 10_000_000, 500, 10)
+            m2 = st.number_input("Month 2 CCU (M2)", 0, 10_000_000, 320, 10)
+            m3 = st.number_input("Month 3 CCU (M3)", 0, 10_000_000, 240, 10)
+        with i2:
+            price = st.number_input("Base Price (USD)", 0.0, 200.0, 14.99, 0.5)
+            if price == 0.0:
+                disc_cnt = 0
+                max_disc = 0
+                st.slider(
+                    "Discounts in first 3 months", 0, 5, 0, disabled=True,
+                    help="Free-to-play games ($0.00) cannot have percentage discounts.",
+                )
+                st.slider(
+                    "Max discount % offered", 0, 90, 0, 5, disabled=True,
+                    help="Free-to-play games ($0.00) cannot have percentage discounts.",
+                )
+            else:
+                disc_cnt = st.slider("Discounts in first 3 months", 0, 5, 0)
+                if disc_cnt == 0:
+                    max_disc = 0
+                    st.slider(
+                        "Max discount % offered", 0, 90, 0, 5, disabled=True,
+                        help="Set 'Discounts in first 3 months' > 0 to adjust discount percentage.",
+                    )
+                else:
+                    max_disc = st.slider("Max discount % offered", 5, 90, 20, 5)
+        with i3:
+            dlc = st.slider("DLC count", 0, 10, 0)
+            upd = st.slider("Patches in first 3 months", 0, 20, 0)
+            pos = st.slider("Positive reviews %", 0, 100, 75)
+            model = st.selectbox("Forecast model (H3)", core.MODELS, index=core.MODELS.index(best_h3))
+
+        game = pd.DataFrame([{
+            "app_id": 0,
+            "game_name": "Simulated game",
+            "genre": genre,
+            "ccu_history": f"{m1};{m2};{m3}",
+            "price_usd": price,
+            "discount_count": disc_cnt,
+            "max_discount_pct": float(max_disc),
+            "dlc_count": dlc,
+            "update_count": upd,
+            "positive_review_pct": pos,
+        }])
+        m6_hat = max(0.0, float(core.predict_m6(rb, game, model, "H3")[0]))
+        drop = core.drop_pct(m1, m6_hat)
+        tier = int(core.assign_tier(game, rb.ref).iloc[0])
+        pmed = rb.ref.price_median.get(genre, price)
+        curve = core.survival_curve(sb, game)
+
+        st.divider()
+        k = st.columns(4)
+        k[0].metric("Predicted Month-6 CCU", f"{m6_hat:,.0f}")
+        k[1].metric("Expected drop-off (M1 → M6)", f"{drop:.1f}%")
+        k[2].metric("P(still viable at M6), Cox", f"{curve['Cox PH'].iloc[-1] * 100:.1f}%")
+        k[3].metric(
+            "Volume tier", "High" if tier else "Low",
+            help=f"Genre median M1 = {rb.ref.m1_median.get(genre, float('nan')):,.0f}; genre median price = ${pmed:.2f}",
+        )
+
+        ch1, ch2 = st.columns(2)
+        with ch1:
+            fig = go.Figure()
+            fig.add_trace(
+                go.Scatter(x=[1, 2, 3], y=[m1, m2, m3], mode="lines+markers", name="Observed", line=dict(color=PALETTE[0]))
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=[3, 6], y=[m3, m6_hat], mode="lines+markers", name="Forecast",
+                    line=dict(color=PALETTE[1], dash="dash"), marker=dict(symbol="diamond", size=10),
+                )
+            )
+            fig.update_layout(
+                title="CCU trajectory", height=340, xaxis=dict(title="Month", dtick=1),
+                yaxis_title="CCU", margin=dict(t=50),
+            )
+            st.plotly_chart(fig, width="stretch")
+        with ch2:
+            fig = go.Figure()
+            for i, col in enumerate([c for c in curve.columns if c != "month"]):
+                fig.add_trace(
+                    go.Scatter(
+                        x=curve.month, y=curve[col], mode="lines+markers", name=col,
+                        line=dict(shape="hv", color=PALETTE[i]),
+                    )
+                )
+            fig.update_layout(
+                title="Survival probability S(t)", height=340, xaxis=dict(title="Month", dtick=1),
+                yaxis=dict(title="S(t)", range=[0, 1.02]), margin=dict(t=50),
+            )
+            st.plotly_chart(fig, width="stretch")
+
+        surv6 = float(curve["Cox PH"].iloc[-1])
+        adv = core.build_advice(
+            {
+                "genre": genre,
+                "m1": m1,
+                "m2": m2,
+                "m3": m3,
+                "price": price,
+                "dlc": dlc,
+                "upd": upd,
+                "pos": pos,
+                "disc_cnt": disc_cnt,
+                "max_disc": float(max_disc),
+            },
+            m6_hat,
+            rb.ref,
+            tier,
+            surv6,
+        )
+
+        if adv is not None:
+            st.markdown(f"### Health check vs. a typical {genre.replace('_', ' ')} game")
+            st.dataframe(pd.DataFrame(adv["snapshot"]), width="stretch", hide_index=True)
+
+            st.markdown("### Recommended strategy")
+            card(adv["primary"])
+
+            if adv.get("signals"):
+                st.markdown("#### Also worth checking")
+                st.caption("Extra observations from your numbers. They add detail but do not change the strategy above.")
+                icon = {"risk": "🔴", "watch": "🟡", "good": "🟢"}
+                for sig in adv["signals"]:
+                    st.markdown(f"{icon.get(sig['level'], '•')} {esc(sig['text'])}")
+        else:
+            st.warning("Prescriptive advice could not be generated for these inputs.")
+
+        st.divider()
+        with st.expander("Batch scoring: upload a CSV of games with Month 1-3 data"):
+            st.caption(
+                "Needs: " + ", ".join(core.REQUIRED_COLS)
+                + ". `ccu_history` only needs the first 3 months (e.g. `500;320;240`). `patch_dates` and `price_history` are parsed automatically."
+            )
+            bf = st.file_uploader("Games to score", type=["csv"], key="batch")
+            if bf is not None:
+                try:
+                    bdf, bmsgs = core.validate_dataset(pd.read_csv(bf), need_m6=False)
+                    for m in bmsgs:
+                        st.info(m)
+                    scored = core.score_games(bdf, rb, sb, model)
+                    display_cols = [
+                        "app_id", "game_name", "genre", "ccu_history", "price_usd", "discount_count",
+                        "update_count", "m6_ccu_pred", "drop_pct_pred", "survival_prob_m6",
+                        "strategy", "priority", "recommended_action", "first_step", "also_check",
+                    ]
+                    st.dataframe(scored[display_cols], width="stretch", height=320)
+                    st.download_button(
+                        "Download scored CSV",
+                        scored.to_csv(index=False).encode(),
+                        "scored_games.csv",
+                        "text/csv",
+                    )
+                except Exception as e:
+                    st.error(f"Could not score this file: {e}")
+        render_glossary("advisor")
 
 # ================================================================== CLUSTERS TAB
 with tabC:
@@ -1012,10 +1644,71 @@ with tabV:
                     "cases": "Cases", "games": "Games", "pred": "Predicted lift %", "act": "Actual lift %",
                     "act_lo": "Actual: low (95%) %", "act_hi": "Actual: high (95%) %",
                     "within20": "Within 20 pts %", "within50": "Within 50 pts %", "rose": "Rose %"}).round(1), width="stretch", hide_index=True)
-            st.info(
-                "Short sales are predicted well. Sales covering half the month or more are overshot (actual about 3/4 of predicted), and the next-month carry-over is close to zero in real games, "
-                "which fits a sale's effect being gone by the second month. Sales for most of a month are rare, so their range is wide."
+            try:
+                sus_c = calibrated_sustain(uid_, raw_v)
+                det = sus_c.cal_detail
+                st.info(
+                    f"Measured on this dataset: patches land at about {sus_c.cal_patch:.0%} of the planner's single-month effect, "
+                    f"sales of half a month or more at {sus_c.cal_sale_long:.0%} of predicted, and the next-month carry-over at {sus_c.cal_sale_carry:.0%}. "
+                    "These are the 'cautious' scales used in Tab 5; they are re-measured whenever you load a different CSV."
+                )
+                if len(det):
+                    with st.expander("How the cautious scales were measured"):
+                        st.dataframe(det.round(2), width="stretch", hide_index=True)
+                        st.caption("Raw ratio = actual / predicted on the log scale. 90% low/high is a game-level bootstrap. "
+                                   "If a row says 'fallback', the sample was too small and a built-in default is used instead.")
+            except Exception as e:
+                st.caption(f"Cautious scales could not be measured here ({type(e).__name__}).")
+
+            st.markdown("### Does the strength of a patch or sale depend on the game's group?")
+            st.caption(
+                "Static traits (genre, play mode, price tier, peer cluster) and how often a game patches could change how strong an event is. "
+                "Two checks: (1) a fixed-effects model with the effect split by group and a test of whether the groups really differ; "
+                "(2) on held-out games, does knowing the group bring the predicted lift closer to what similar real games did than one effect for everybody?"
             )
+            try:
+                HT = get_het(uid_, raw_v)
+                nice = {"genre": "Genre", "mode": "Play mode", "price_tier": "Price tier", "cluster": "Peer cluster (16)", "freq_band": "Patching frequency (last 12 months)"}
+                pt = HT["tests"].copy()
+                pt["Dimension"] = pt["dimension"].map(nice)
+                pt["Groups differ? (p-value)"] = pt["p_value"].map("{:.3f}".format)
+                pt["Gap to similar real games: one effect (pts)"] = pt["gap_global_pts"].map("{:.1f}".format)
+                pt["Gap: group effects (pts)"] = pt["gap_group_pts"].map("{:.1f}".format)
+                pt["Gap: shrunk group effects (pts)"] = pt["gap_shrunk_pts"].map("{:.1f}".format)
+                pt["Better with groups?"] = np.where((pt["gap_group_pts"] < pt["gap_global_pts"] - 0.2) & (pt["p_value"] < 0.10), "yes", "no")
+                st.markdown("**Patches**")
+                st.dataframe(pt[["Dimension", "Groups differ? (p-value)", "Gap to similar real games: one effect (pts)", "Gap: group effects (pts)",
+                                 "Gap: shrunk group effects (pts)", "Better with groups?"]], hide_index=True, width="stretch")
+                st_ = HT["sale_tests"].copy()
+                st_["Dimension"] = st_["dimension"].map(nice)
+                st_["Groups differ? (p-value)"] = st_["p_value"].map("{:.3f}".format)
+                st_["Gap: one effect (pts)"] = st_["gap_global_pts"].map("{:.1f}".format)
+                st_["Gap: group effects (pts)"] = st_["gap_group_pts"].map("{:.1f}".format)
+                st_["Better with groups?"] = np.where((st_["gap_group_pts"] < st_["gap_global_pts"] - 0.2) & (st_["p_value"] < 0.10), "yes", "no")
+                st.markdown("**Sales**")
+                st.dataframe(st_[["Dimension", "Groups differ? (p-value)", "Gap: one effect (pts)", "Gap: group effects (pts)", "Better with groups?"]],
+                             hide_index=True, width="stretch")
+                p_better = [nice[d_] for d_, b_ in zip(pt["dimension"], pt["Better with groups?"]) if b_ == "yes"]
+                s_better = [nice[d_] for d_, b_ in zip(st_["dimension"], st_["Better with groups?"]) if b_ == "yes"]
+                st.info(
+                    f"Patches: group-specific effects improved the estimate for {', '.join(p_better) if p_better else 'none of the groupings'}; "
+                    f"sales: {', '.join(s_better) if s_better else 'none of the groupings'}. "
+                    "'Gap' is the average distance, in percentage points of lift, between the predicted and the real group averages on held-out games (smaller is better). "
+                    "A group effect is only worth using where the groups differ significantly (p below 0.10) AND the gap shrinks; the optimizer uses genre-specific sale effects for that reason."
+                )
+                with st.expander("Effect by group (details)"):
+                    pick = st.selectbox("Event and grouping", [f"Patches by {nice[d_]}" for d_ in heterogeneity.DIMS] + [f"Sales by {nice[d_]}" for d_ in heterogeneity.SALE_DIMS], key="het_pick")
+                    ev_, dim_ = ("Patches", [k for k, v in nice.items() if pick.endswith(v)][0]) if pick.startswith("Patches") else ("Sales", [k for k, v in nice.items() if pick.endswith(v)][0])
+                    src = HT["groups"][dim_] if ev_ == "Patches" else HT["sale_groups"][dim_]
+                    if src["effects"] is not None:
+                        st.markdown("Level of players this many months after the event vs no event (same-month and after 3 months)")
+                        st.dataframe(src["effects"].round(1), hide_index=True, width="stretch")
+                    if len(src["scored"]):
+                        st.markdown("Held-out check against similar real games (actual = what the 100 closest games did)")
+                        st.dataframe(src["scored"].round(1), hide_index=True, width="stretch")
+                st.caption("Small groups are noisy: a group needs 150 patch months (50 sale months) to get its own effect, and shrunk effects pull small groups toward the overall effect.")
+            except Exception as e:
+                st.caption(f"Group comparison could not be run here ({type(e).__name__}: {e}).")
 
             with st.expander("Do the effect sizes hold up? (random halves, before/after 2022, placebo)"):
                 kk = st.columns(3)

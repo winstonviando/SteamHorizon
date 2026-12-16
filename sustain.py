@@ -37,11 +37,11 @@ MAX_H = 60          # months ahead covered by the backtest ranges
 CAD_FROM_AGE = 13   # cadence (patches in months t-12..t-4) needs a full year of history
 MIN_PREV = 50.0
 SHRINK_N = 300      # cells with fewer rows are pulled towards the stage average
-# Cautious patch effect: compared with similar real games that patched as often before (Tab 4), all patch months
-# lifted players by about 0.6x what the planner's generic +12.5% says (+7.7% actual).
+# FALLBACK cautious scales, used only when the active dataset is too small to calibrate them (see calibration.py,
+# which measures them from the matched real-game tests on the data actually loaded). On the original 874-game CSV the
+# measured values were about 0.6 (patches), 0.77 (long sales) and 0.25 (sale carry-over).
+DAYS_PER_MONTH = 30.4375   # average month; sale fraction = min(days / DAYS_PER_MONTH, 1)
 CAUTIOUS_PATCH = 0.60
-# Sales (matched test on real games, Tab 4): sales lasting half a month or more came out at ~3/4 of the model's lift,
-# short sales matched, and the carry-over into the next month was close to zero.
 SALE_LONG_SCALE = 0.77     # applied to the sale effect when the sale covers >= half the month
 SALE_CARRY_SCALE = 0.25    # applied to the sale effect 1+ months after the sale
 Z = 1.96
@@ -86,6 +86,20 @@ class Sustain:
         self.panel = pd.DataFrame()
         self.latest_mo = 0
         self.cad_robust = None
+        # cautious-view scales; start at the module fallbacks, replaced by calibration.derive() on the active data
+        self.cal_patch, self.cal_sale_long, self.cal_sale_carry = CAUTIOUS_PATCH, SALE_LONG_SCALE, SALE_CARRY_SCALE
+        self.cal_detail = pd.DataFrame()
+        self.cal_from_data = False
+
+    def set_calibration(self, cal: dict | None) -> "Sustain":
+        """Install dataset-derived cautious scales (see calibration.py). None keeps the fallbacks."""
+        if cal:
+            self.cal_patch = float(cal.get("patch", CAUTIOUS_PATCH))
+            self.cal_sale_long = float(cal.get("sale_long", SALE_LONG_SCALE))
+            self.cal_sale_carry = float(cal.get("sale_carry", SALE_CARRY_SCALE))
+            self.cal_detail = cal.get("detail", pd.DataFrame())
+            self.cal_from_data = bool(cal.get("from_data", False))
+        return self
 
     # ================================================================== fit
     @classmethod
@@ -347,7 +361,7 @@ class Sustain:
         sl = np.zeros(L)
         for y in range(years):
             pt[12 * y: 12 * y + 12] = self.spread(patches_per_year, 12, 1.0, 0.5)
-            sl[12 * y: 12 * y + 12] = self.spread(sales_per_year, 12, min(sale_days, 30) / 30.0, 0.25)
+            sl[12 * y: 12 * y + 12] = self.spread(sales_per_year, 12, min(sale_days / DAYS_PER_MONTH, 1.0), 0.25)
         return pt, sl
 
     def path(self, state: dict, fut_patch: np.ndarray, fut_sale: np.ndarray, use_cadence: bool = False, patch_scale: float = 1.0,
@@ -360,8 +374,8 @@ class Sustain:
             v = ts[idx - h]
             if not sale_cautious:
                 return self.r_sale[h] * v
-            v = v * SALE_LONG_SCALE if v >= 0.5 else v
-            return self.r_sale[h] * v * (1.0 if h == 0 else SALE_CARRY_SCALE)
+            v = v * self.cal_sale_long if v >= 0.5 else v
+            return self.r_sale[h] * v * (1.0 if h == 0 else self.cal_sale_carry)
         def bump(idx):
             return sum(patch_scale * self.r_patch[h] * tp[idx - h] + sale_term(h, idx) for h in range(BUMP_H + 1))
         lc0 = float(np.log1p(state["ccu"]))
@@ -454,12 +468,12 @@ class Sustain:
                  "hist_patch": hp, "hist_sale": hs}
         info = {"name": r["game"], "month": str(r["month"]), "unknown_events": unknown,
                 "history": pd.DataFrame({"month": d["month"].astype(str), "ccu": d["ccu"]}),
-                "patch_months_12": int(hp.sum()), "sale_days_12": float(hs.sum() * 30)}
+                "patch_months_12": int(hp.sum()), "sale_days_12": float(hs.sum() * DAYS_PER_MONTH)}
         return state, info
 
     def state_manual(self, ccu: float, age: int, genre: str, patches_12m: int, sale_days_12m: int) -> dict:
         n_sales = max(1, round(sale_days_12m / 14)) if sale_days_12m > 0 else 0
-        frac = min(sale_days_12m / n_sales / 30.0, 1.0) if n_sales else 0.0
+        frac = min(sale_days_12m / n_sales / DAYS_PER_MONTH, 1.0) if n_sales else 0.0
         return {"ccu": float(ccu), "age": int(age), "genre": genre,
                 "hist_patch": self.spread(patches_12m, 12, 1.0, 0.5),
                 "hist_sale": self.spread(n_sales, 12, frac, 0.25) if n_sales else np.zeros(12)}

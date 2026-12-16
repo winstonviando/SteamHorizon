@@ -494,9 +494,9 @@ def matched_profile(panel, raw, K=4, k_ctrl=100):
         since = next((k for k in range(1, 13) if getattr(r, f"pl{k}") > 0), 13)
         rows.append((r.g, "2+ patches in the month" if multi else "Single patch", fb, r.y - pool.y.values[sel].mean(),
                      coef[int(r.fold)]["pm" if multi else "ps"][0], fe[(fb, 1 if multi else 0)],
-                     r.mo, r.patch_n, r.freq12, r.pl1, since, r.age, r.prev_ccu, r.genre_c))
+                     r.mo, r.patch_n, r.freq12, r.pl1, since, r.age, r.prev_ccu, r.genre_c, r.cluster, int(r.fold)))
     a = pd.DataFrame(rows, columns=["g", "Type", "How often the game patches", "act", "pred_one", "pred_freq",
-                                    "mo", "patch_n", "freq12", "prev_patched", "since", "age", "prev_ccu", "genre"])
+                                    "mo", "patch_n", "freq12", "prev_patched", "since", "age", "prev_ccu", "genre", "cluster", "fold"])
     PDETAIL.clear(); PDETAIL["a"] = a.copy()
 
     def summ(x, label_t, label_f):

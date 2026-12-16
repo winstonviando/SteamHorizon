@@ -690,6 +690,8 @@ def assign_tier(df: pd.DataFrame, ref: Reference) -> pd.Series:
     ccu = _extract_ccu_matrix(df, min_months=1)
     m1_s = pd.Series(ccu[:, 0], index=df.index)
     med = df["genre"].map(ref.m1_median)
+    if ref.m1_median:  # genre unseen in the training split -> use the overall median of genre medians
+        med = med.fillna(float(np.nanmedian(list(ref.m1_median.values()))))
     return (m1_s >= med).astype(int)
 
 
@@ -872,19 +874,21 @@ class RegressionBundle:
 def train_regressors(
     df: pd.DataFrame, test_size: float = 0.2, seed: int = 42
 ) -> RegressionBundle:
-    ref = Reference.fit(df)
-    feats = build_features(df, ref)
+    """Month-6 regressors. The split happens FIRST; genre reference statistics (tier cut-offs etc.)
+    are learned from the training rows only, so nothing from the test games leaks into features."""
+    if not 0 < test_size < 1:
+        raise ValueError("test_size must be between 0 and 1.")
     ccu = _extract_ccu_matrix(df, min_months=6)
     m6_all = ccu[:, 5]
     y = log_target(m6_all)
-    if not 0 < test_size < 1:
-        raise ValueError("test_size must be between 0 and 1.")
-    strata = df["genre"].astype(str) + "_" + feats["H1"]["tier"].astype(str)
+    strata = df["genre"].astype(str)
     counts = strata.value_counts()
     stratify = strata if len(counts) > 1 and counts.min() >= 2 else None
     idx_tr, idx_te = train_test_split(
         np.arange(len(df)), test_size=test_size, random_state=seed, stratify=stratify
     )
+    ref = Reference.fit(df.iloc[idx_tr])
+    feats = build_features(df, ref)
     rows, preds, fitted = [], [], {}
     for h in HORIZONS:
         X = feats[h]
@@ -1018,23 +1022,45 @@ class SurvivalBundle:
     ibs: float | None
     km_data: pd.DataFrame
     notes: list[str]
+    cox_cindex_test: float | None = None      # Cox C-index on held-out games
+    cox_cindex_late: float | None = None      # held-out, only games still alive after month 3 (no look-ahead)
+    rsf_cindex_late: float | None = None
+
+
+def _cindex(T, E, risk) -> float | None:
+    from lifelines.utils import concordance_index
+    try:
+        if len(T) < 10 or int(np.sum(E)) < 3:
+            return None
+        return float(concordance_index(np.asarray(T, float), -np.asarray(risk, float), np.asarray(E, int)))
+    except Exception:
+        return None
 
 
 def fit_survival(
-    df: pd.DataFrame, ref: Reference, test_size: float = 0.2, seed: int = 42
+    df: pd.DataFrame, ref: Reference | None = None, test_size: float = 0.2, seed: int = 42
 ) -> SurvivalBundle:
+    """Cox + RSF. The 80/20 split happens first; covariates, the genre reference and the Cox model
+    are learned on the training games only. `ref` is accepted for backwards compatibility and ignored."""
     notes: list[str] = []
     st = survival_targets(df)
-    cov = SurvivalCovariates().fit(df, ref)
+    idx_tr, idx_te = train_test_split(
+        np.arange(len(df)), test_size=test_size, random_state=seed,
+        stratify=st["event"] if st["event"].nunique() > 1 and st["event"].value_counts().min() >= 2 else None,
+    )
+    ref = Reference.fit(df.iloc[idx_tr])
+    cov = SurvivalCovariates().fit(df.iloc[idx_tr], ref)
     X = cov.transform(df)
+    X_tr_all, X_te_all = X.iloc[idx_tr], X.iloc[idx_te]
+    st_tr, st_te = st.iloc[idx_tr], st.iloc[idx_te]
 
     # Constant columns (e.g. a genre with no games) make the Cox fit diverge.
-    const_cols = [c for c in X.columns if X[c].nunique() <= 1]
+    const_cols = [c for c in X_tr_all.columns if X_tr_all[c].nunique() <= 1]
     if const_cols:
         notes.append(
             "Cox PH ignored constant covariates: " + ", ".join(const_cols) + "."
         )
-    cox_df = pd.concat([X.drop(columns=const_cols), st[["T", "event"]]], axis=1)
+    cox_df = pd.concat([X_tr_all.drop(columns=const_cols), st_tr[["T", "event"]]], axis=1)
     cph = None
     last_err: Exception | None = None
     # Small / low-event datasets can fail to converge; retry with stronger shrinkage.
@@ -1068,7 +1094,13 @@ def fit_survival(
             "p": "p-value",
         }
     )
-    cox_c = float(cph.concordance_index_)
+    cox_c = float(cph.concordance_index_)          # training (in-sample) C-index
+    keep = [c for c in X.columns if c not in const_cols]
+    cox_te = _cindex(st_te["T"], st_te["event"], cph.predict_partial_hazard(X_te_all[keep]).to_numpy())
+    late = (st_te["T"] >= 4).to_numpy() | (st_te["event"] == 0).to_numpy()
+    cox_late = _cindex(st_te["T"][late], st_te["event"][late],
+                       cph.predict_partial_hazard(X_te_all[keep][late]).to_numpy()) if late.any() else None
+    rsf_late = None
 
     rsf = rsf_c = ibs = None
     if RandomSurvivalForest is None or Surv is None:
@@ -1077,12 +1109,6 @@ def fit_survival(
         )
     else:
         try:
-            idx_tr, idx_te = train_test_split(
-                np.arange(len(df)),
-                test_size=test_size,
-                random_state=seed,
-                stratify=st["event"] if st["event"].nunique() > 1 else None,
-            )
             y = Surv.from_arrays(
                 st["event"].astype(bool).to_numpy(), st["T"].astype(float).to_numpy()
             )
@@ -1094,6 +1120,8 @@ def fit_survival(
             )
             rsf.fit(X.iloc[idx_tr], y[idx_tr])
             rsf_c = float(rsf.score(X.iloc[idx_te], y[idx_te]))
+            if late.any():
+                rsf_late = _cindex(st_te["T"][late], st_te["event"][late], rsf.predict(X_te_all[late]))
             t_lo, t_hi = y[idx_te]["time"].min(), y[idx_te]["time"].max()
             times = np.array([t for t in range(1, 7) if t_lo <= t < t_hi], float)
             if len(times) >= 2 and integrated_brier_score is not None:
@@ -1123,6 +1151,9 @@ def fit_survival(
         ibs,
         km,
         notes,
+        cox_cindex_test=cox_te,
+        cox_cindex_late=cox_late,
+        rsf_cindex_late=rsf_late,
     )
 
 

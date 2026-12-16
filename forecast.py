@@ -152,7 +152,7 @@ class Forecaster:
     # ------------------------------------------------------------ scenarios
     def scenarios(self, state: dict, sale_days: int = 14) -> pd.DataFrame:
         """Standard what-ifs, ranked by average players over the next 3 months."""
-        s = sale_days / 30.0
+        s = min(sale_days / 30.4375, 1.0)
         z = [0, 0, 0]
         plans = {
             "Do nothing": (z, z),
